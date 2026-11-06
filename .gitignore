@@ -1,0 +1,9 @@
+settings.json
+__pycache__/
+*.pyc
+
+# 이미지는 저장소에 올리지 않음
+*.gif
+*.webp
+*.png
+*.apng
