@@ -16,6 +16,7 @@ import os
 import sys
 import time
 import tkinter as tk
+from ctypes import wintypes
 from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageSequence, ImageTk
@@ -179,6 +180,33 @@ def virtual_screen():
         return None
 
 
+class MonitorInfo(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+
+def monitor_area(x, y, w, h):
+    """주어진 영역이 가장 많이 걸친(없으면 가장 가까운) 모니터 영역 (x, y, w, h)."""
+    try:
+        user32 = ctypes.windll.user32
+        user32.MonitorFromRect.restype = wintypes.HMONITOR
+        user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
+        rect = wintypes.RECT(x, y, x + w, y + h)
+        info = MonitorInfo(cbSize=ctypes.sizeof(MonitorInfo))
+        monitor = user32.MonitorFromRect(ctypes.byref(rect), 2)  # 2: 겹치는 모니터가 없으면 가장 가까운 것
+        if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+            return None
+        m = info.rcMonitor
+        return m.left, m.top, m.right - m.left, m.bottom - m.top
+    except Exception:
+        return None
+
+
+def fit_axis(pos, size, start, length):
+    """한 방향의 위치를 화면 안으로 맞춤. 화면보다 크면 화면에 빈 곳이 남지 않게만 맞춤."""
+    a, b = start, start + length - size
+    return min(max(pos, min(a, b)), max(a, b))
+
+
 class GifOnScreen:
     def __init__(self, gif_path, scale=None):
         self.gif_path = gif_path
@@ -266,12 +294,17 @@ class GifOnScreen:
         self.tick()
 
     def keep_anchor(self, change):
-        """change()로 크기가 바뀌어도 캐릭터의 아래쪽 가운데 위치는 유지."""
+        """change()로 크기가 바뀌어도 캐릭터의 아래쪽 가운데 위치는 유지하되, 화면 밖으로는 나가지 않게 함."""
         # winfo_* 는 연달아 바꿀 때 이전 값을 줄 수 있으므로 직접 기억한 위치와 이미지 크기를 씀
-        cx, by = self.x + self.photo.width() // 2, self.y + self.photo.height()
+        area = monitor_area(self.x, self.y, self.photo.width(), self.photo.height())
         change()
         self.root.update_idletasks()
-        self.move(cx - self.photo.width() // 2, by - self.photo.height())
+        w, h = self.photo.width(), self.photo.height()
+        cx, by = self.anchor
+        x, y = cx - w // 2, by - h
+        if area:
+            x, y = fit_axis(x, w, area[0], area[2]), fit_axis(y, h, area[1], area[3])
+        self.move(x, y)
         self.root.after(50, self.save)
 
     def set_gif(self, path, scale=None):
@@ -382,6 +415,13 @@ class GifOnScreen:
         self.x, self.y = x, y
         self.root.geometry(f"+{x}+{y}")
 
+    def set_anchor(self):
+        """지금 위치를 크기를 바꿀 때의 기준점(아래쪽 가운데)으로 기억.
+
+        화면 안으로 밀어 넣은 위치는 기준으로 삼지 않아서, 크기를 되돌리면 제자리로 돌아옴.
+        """
+        self.anchor = self.x + self.photo.width() // 2, self.y + self.photo.height()
+
     def place_initial(self):
         self.root.update_idletasks()
         w, h = self.root.winfo_reqwidth(), self.root.winfo_reqheight()
@@ -391,6 +431,7 @@ class GifOnScreen:
             y = self.root.winfo_screenheight() - h - 80
         x, y = self.clamp(x, y, w, h)
         self.move(x, y)
+        self.set_anchor()
 
     def clamp(self, x, y, w, h):
         vs = virtual_screen()
@@ -409,6 +450,7 @@ class GifOnScreen:
             return
         dx, dy = self.drag_off
         self.move(e.x_root - dx, e.y_root - dy)
+        self.set_anchor()
 
     def on_release(self, e):
         self.save()
