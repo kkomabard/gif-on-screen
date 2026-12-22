@@ -1,15 +1,16 @@
-"""바탕화면 위에 투명 배경 GIF를 띄우는 작은 프로그램.
+"""바탕화면 위에 투명 배경 GIF, APNG, WebP를 띄우는 작은 프로그램.
 
 - 왼쪽 버튼으로 끌어서 위치 이동
 - 오른쪽 클릭 메뉴: GIF 바꾸기 / 항상 위에 표시 / 위치 고정 / 크기 / 종료
 - 위치, 설정, 고른 GIF는 settings.json 에 저장되어 다음 실행 때 그대로 복원됨
 
-사용법: pythonw gif_on_screen.pyw [GIF 경로]
+사용법: pythonw gif_on_screen.pyw [GIF/APNG/WebP 경로]
 """
 import ctypes
 import json
 import os
 import sys
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
@@ -20,7 +21,10 @@ DEFAULT_GIF = os.path.join(HERE, "arknights-amiya-transparent.gif")
 CFG_PATH = os.path.join(HERE, "settings.json")
 KEY = (255, 0, 254)  # 이 색은 창에서 투명하게 처리됨
 KEY_HEX = "#%02x%02x%02x" % KEY
-SCALES = [50, 75, 100, 125, 150, 200]
+SCALE_MIN, SCALE_MAX = 1, 500
+SCALES = [50, 75, 100, 125, 150, 200, 300, 500]  # 메뉴에서 바로 고르는 크기
+CACHE_BYTES = 512 * 1024 * 1024  # 크기를 바꾼 프레임을 메모리에 담아 두는 한도
+TINY_PX = 24  # 이보다 작으면 우클릭하기 어려우므로 시작할 때 크기 조절 창을 띄움
 DEFAULTS = {"x": None, "y": None, "topmost": True, "locked": False, "scale": 100, "gif": None}
 
 
@@ -42,25 +46,41 @@ def save_cfg(cfg):
         pass
 
 
-def load_frames(path, scale):
-    """GIF의 모든 프레임을 투명 키 색 위에 합성한 PhotoImage 목록으로 변환."""
-    src = Image.open(path)
+def clamp_scale(value):
+    """크기 값을 1~500 사이 정수로 맞춤. 숫자가 아니면 None."""
+    try:
+        return min(max(int(round(float(value))), SCALE_MIN), SCALE_MAX)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def load_frames(path):
+    """GIF, APNG, WebP의 모든 프레임을 원본 크기 RGBA 이미지 목록으로 읽음."""
     frames, delays = [], []
-    for fr in ImageSequence.Iterator(src):
-        rgba = fr.convert("RGBA")
-        if scale != 100:
-            w, h = rgba.size
-            rgba = rgba.resize((max(1, w * scale // 100), max(1, h * scale // 100)), Image.LANCZOS)
-        r, g, b, a = rgba.split()
-        # 이미지 안에 키 색과 똑같은 픽셀이 있으면 구멍이 나므로 파랑 254를 253으로 살짝 바꿈
-        b = b.point(lambda v: 253 if v == KEY[2] else v)
-        rgb = Image.merge("RGB", (r, g, b))
-        mask = a.point(lambda v: 255 if v >= 128 else 0)
-        canvas = Image.new("RGB", rgb.size, KEY)
-        canvas.paste(rgb, (0, 0), mask)
-        frames.append(ImageTk.PhotoImage(canvas))
-        delays.append(max(20, int(fr.info.get("duration", 100) or 100)))
+    with Image.open(path) as src:
+        # APNG의 첫 이미지가 미지원 뷰어용 대체 이미지면 애니메이션에 속하지 않으므로 건너뜀
+        skip = 1 if src.info.get("default_image") and getattr(src, "n_frames", 1) > 1 else 0
+        for i, fr in enumerate(ImageSequence.Iterator(src)):
+            if i < skip:
+                continue
+            frames.append(fr.convert("RGBA"))
+            delays.append(max(20, int(fr.info.get("duration", 100) or 100)))
     return frames, delays
+
+
+def render_frame(rgba, scale):
+    """프레임 하나를 크기에 맞추고 투명 키 색 위에 합성한 PhotoImage로 변환."""
+    if scale != 100:
+        w, h = rgba.size
+        rgba = rgba.resize((max(1, w * scale // 100), max(1, h * scale // 100)), Image.LANCZOS)
+    r, g, b, a = rgba.split()
+    # 이미지 안에 키 색과 똑같은 픽셀이 있으면 구멍이 나므로 파랑 254를 253으로 살짝 바꿈
+    b = b.point(lambda v: 253 if v == KEY[2] else v)
+    rgb = Image.merge("RGB", (r, g, b))
+    mask = a.point(lambda v: 255 if v >= 128 else 0)
+    canvas = Image.new("RGB", rgb.size, KEY)
+    canvas.paste(rgb, (0, 0), mask)
+    return ImageTk.PhotoImage(canvas)
 
 
 def virtual_screen():
@@ -87,7 +107,8 @@ class GifOnScreen:
 
         self.topmost = tk.BooleanVar(value=self.cfg["topmost"])
         self.locked = tk.BooleanVar(value=self.cfg["locked"])
-        self.scale = tk.IntVar(value=self.cfg["scale"] if self.cfg["scale"] in SCALES else 100)
+        self.scale = tk.IntVar(value=clamp_scale(self.cfg["scale"]) or 100)
+        self.size_win = self.size_job = None
         self.apply_topmost()
         self.apply_lock()
 
@@ -100,6 +121,9 @@ class GifOnScreen:
         size_menu = tk.Menu(self.menu, tearoff=0)
         for s in SCALES:
             size_menu.add_radiobutton(label=f"{s}%", value=s, variable=self.scale, command=self.apply_scale)
+        size_menu.add_separator()
+        size_menu.add_command(label="직접 조절...", command=self.open_size_window)
+        self.size_menu = size_menu
         self.menu.add_cascade(label="크기", menu=size_menu)
         self.menu.add_separator()
         self.menu.add_command(label="종료", command=self.quit)
@@ -112,25 +136,34 @@ class GifOnScreen:
         self.root.bind("<Escape>", lambda e: self.quit())
 
         self.frames, self.delays, self.idx, self.job = [], [], 0, None
+        self.cache, self.cache_used = {}, 0
         self.load_and_play()
         self.place_initial()
+        if max(self.root.winfo_reqwidth(), self.root.winfo_reqheight()) < TINY_PX:
+            self.open_size_window()
 
     # --- 애니메이션 ---
     def load_and_play(self):
+        self.frames, self.delays = load_frames(self.gif_path)
+        self.idx = 0
+        self.restart()
+
+    def restart(self):
+        """만들어 둔 프레임을 버리고 현재 크기로 다시 재생."""
         if self.job:
             self.root.after_cancel(self.job)
-        self.frames, self.delays = load_frames(self.gif_path, self.scale.get())
-        self.idx = 0
+        self.cache, self.cache_used = {}, 0
+        # 슬라이더를 끄는 중에는 self.scale 이 먼저 바뀌므로, 재생에 쓰는 크기는 따로 둠
+        self.play_scale = self.scale.get()
         self.tick()
 
-    def reload_keep_anchor(self):
-        """다시 불러와도 캐릭터의 아래쪽 가운데 위치는 유지."""
-        old_w, old_h = self.root.winfo_width(), self.root.winfo_height()
-        cx, by = self.root.winfo_x() + old_w // 2, self.root.winfo_y() + old_h
-        self.load_and_play()
+    def keep_anchor(self, change):
+        """change()로 크기가 바뀌어도 캐릭터의 아래쪽 가운데 위치는 유지."""
+        # winfo_* 는 연달아 바꿀 때 이전 값을 줄 수 있으므로 직접 기억한 위치와 이미지 크기를 씀
+        cx, by = self.x + self.photo.width() // 2, self.y + self.photo.height()
+        change()
         self.root.update_idletasks()
-        w, h = self.root.winfo_reqwidth(), self.root.winfo_reqheight()
-        self.root.geometry(f"+{cx - w // 2}+{by - h}")
+        self.move(cx - self.photo.width() // 2, by - self.photo.height())
         self.root.after(50, self.save)
 
     def set_gif(self, path):
@@ -138,19 +171,41 @@ class GifOnScreen:
         try:
             Image.open(path).verify()
             self.gif_path = path
-            self.reload_keep_anchor()
+            self.keep_anchor(self.load_and_play)
         except Exception as exc:
             self.gif_path = old
             self.load_and_play()
             messagebox.showerror("GIF 바꾸기", "이 파일을 열 수 없어요." + chr(10) * 2 + f"{path}" + chr(10) * 2 + f"{exc}", parent=self.root)
 
     def tick(self):
-        self.label.config(image=self.frames[self.idx])
-        delay = self.delays[self.idx]
+        started = time.perf_counter()
+        photo = self.get_photo(self.idx)
+        self.label.config(image=photo)
+        self.photo = photo  # 참조를 놓으면 화면에서 이미지가 사라짐
+        # 프레임을 만드는 데 쓴 시간만큼 덜 기다리고, 늦었으면 프레임을 건너뛰어 재생 속도를 유지
+        wait = self.delays[self.idx] - int((time.perf_counter() - started) * 1000)
         self.idx = (self.idx + 1) % len(self.frames)
-        self.job = self.root.after(delay, self.tick)
+        while wait <= 0:
+            wait += self.delays[self.idx]
+            self.idx = (self.idx + 1) % len(self.frames)
+        self.job = self.root.after(max(10, wait), self.tick)  # 화면을 다시 그릴 틈은 항상 남김
+
+    def get_photo(self, idx):
+        """프레임은 처음 보일 때 만들고, 한도 안에서만 담아 둠."""
+        photo = self.cache.get(idx)
+        if photo is None:
+            photo = render_frame(self.frames[idx], self.play_scale)
+            size = photo.width() * photo.height() * 4
+            if self.cache_used + size <= CACHE_BYTES:
+                self.cache[idx] = photo
+                self.cache_used += size
+        return photo
 
     # --- 위치 ---
+    def move(self, x, y):
+        self.x, self.y = x, y
+        self.root.geometry(f"+{x}+{y}")
+
     def place_initial(self):
         self.root.update_idletasks()
         w, h = self.root.winfo_reqwidth(), self.root.winfo_reqheight()
@@ -159,7 +214,7 @@ class GifOnScreen:
             x = self.root.winfo_screenwidth() - w - 40
             y = self.root.winfo_screenheight() - h - 80
         x, y = self.clamp(x, y, w, h)
-        self.root.geometry(f"+{x}+{y}")
+        self.move(x, y)
 
     def clamp(self, x, y, w, h):
         vs = virtual_screen()
@@ -171,19 +226,20 @@ class GifOnScreen:
         return x, y
 
     def on_press(self, e):
-        self.drag_off = (e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y())
+        self.drag_off = (e.x_root - self.x, e.y_root - self.y)
 
     def on_drag(self, e):
         if self.locked.get():
             return
         dx, dy = self.drag_off
-        self.root.geometry(f"+{e.x_root - dx}+{e.y_root - dy}")
+        self.move(e.x_root - dx, e.y_root - dy)
 
     def on_release(self, e):
         self.save()
 
     # --- 메뉴 동작 ---
     def on_menu(self, e):
+        self.size_menu.entryconfig("end", label=f"직접 조절... (현재 {self.scale.get()}%)")
         try:
             self.menu.tk_popup(e.x_root, e.y_root)
         finally:
@@ -198,7 +254,75 @@ class GifOnScreen:
         self.save()
 
     def apply_scale(self):
-        self.reload_keep_anchor()
+        if self.size_job:
+            self.root.after_cancel(self.size_job)
+            self.size_job = None
+        self.keep_anchor(self.restart)
+        if self.size_win:
+            self.size_text.set(str(self.scale.get()))
+
+    def open_size_window(self):
+        """1~500% 사이를 슬라이더나 숫자로 정하는 창."""
+        if self.size_win:
+            self.size_win.lift()
+            self.size_win.focus_force()
+            return
+        win = self.size_win = tk.Toplevel(self.root)
+        win.title("크기 조절")
+        win.resizable(False, False)
+        win.transient(self.root)  # 크게 키운 GIF에 가려지지 않게 항상 그 위에 둠
+        win.attributes("-topmost", True)
+        win.protocol("WM_DELETE_WINDOW", self.close_size_window)
+        win.bind("<Escape>", lambda e: self.close_size_window())
+
+        self.size_text = tk.StringVar(value=str(self.scale.get()))
+        # 슬라이더는 self.scale 을 직접 바꾸므로 메뉴와도 항상 같은 값을 가리킴
+        tk.Scale(
+            win, from_=SCALE_MIN, to=SCALE_MAX, orient="horizontal", length=360, showvalue=False,
+            variable=self.scale, command=self.on_size_slide,
+        ).pack(side="left", padx=(12, 6), pady=12)
+        box = tk.Spinbox(
+            win, from_=SCALE_MIN, to=SCALE_MAX, width=5, justify="right",
+            textvariable=self.size_text, command=self.on_size_entry,
+        )
+        box.pack(side="left")
+        box.bind("<Return>", self.on_size_entry)
+        box.bind("<FocusOut>", self.on_size_entry)
+        tk.Label(win, text="%").pack(side="left", padx=(2, 12))
+
+        win.update_idletasks()
+        w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+        x, y = win.winfo_pointerx() - w // 2, win.winfo_pointery() + 20
+        vs = virtual_screen()
+        if vs:
+            vx, vy, vw, vh = vs
+            x = min(max(x, vx), vx + vw - w - 20)
+            y = min(max(y, vy), vy + vh - h - 90)
+        win.geometry(f"+{x}+{y}")
+        box.focus_force()
+        box.selection_range(0, "end")
+
+    def on_size_slide(self, value):
+        if self.size_text.get() == str(self.scale.get()):
+            return
+        self.size_text.set(str(self.scale.get()))
+        # 끄는 동안 너무 자주 다시 그리지 않게 묶어서 적용
+        if not self.size_job:
+            self.size_job = self.root.after(40, self.apply_scale)
+
+    def on_size_entry(self, e=None):
+        value = clamp_scale(self.size_text.get())
+        if value is None or value == self.scale.get():
+            self.size_text.set(str(self.scale.get()))
+            return
+        self.scale.set(value)
+        self.apply_scale()
+
+    def close_size_window(self):
+        win = self.size_win
+        self.on_size_entry()  # 입력만 하고 닫아도 적용
+        self.size_win = None
+        win.destroy()
 
     def choose_gif(self):
         start = os.path.dirname(self.gif_path) if os.path.isfile(self.gif_path) else HERE
@@ -226,7 +350,7 @@ class GifOnScreen:
         if not hasattr(self, "frames"):
             return
         self.cfg.update(
-            x=self.root.winfo_x(), y=self.root.winfo_y(),
+            x=self.x, y=self.y,
             topmost=self.topmost.get(), locked=self.locked.get(), scale=self.scale.get(),
             gif=None if self.gif_path == DEFAULT_GIF else self.gif_path,
         )
