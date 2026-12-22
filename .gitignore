@@ -1,4 +1,6 @@
 settings.json
+library.json
+*.tmp
 __pycache__/
 *.pyc
 
